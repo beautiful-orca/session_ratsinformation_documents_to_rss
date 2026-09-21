@@ -122,10 +122,6 @@ function cacheCleanup(int $maxAge): void {
 // ---------------------------------------------------------------------
 
 // Precomputed replacement table for fixing common UTF-8-as-Latin1 mojibake.
-// strtr() with a map is faster than chained str_replace calls.
-// Longer/more specific sequences are listed first; strtr() always matches
-// the longest key at each position, so order here doesn't actually matter,
-// but each key must be unique.
 const MOJIBAKE_MAP = [
     'lÃ¤' => 'lä', 'lÃ¶' => 'lö', 'lÃ¼' => 'lü',
     'LÃ¤' => 'Lä', 'LÃ¶' => 'Lö', 'LÃ¼' => 'Lü',
@@ -168,7 +164,7 @@ function newCurlHandle(string $url): CurlHandle {
             'Accept: text/html,application/xhtml+xml',
             'Accept-Language: de,en-US;q=0.7,en;q=0.3',
         ],
-        CURLOPT_ENCODING => '', // ask for/accept gzip/deflate automatically
+        CURLOPT_ENCODING => '',
         CURLOPT_TIMEOUT => 15,
         CURLOPT_CONNECTTIMEOUT => 8,
         CURLOPT_SSL_VERIFYPEER => true,
@@ -179,9 +175,7 @@ function newCurlHandle(string $url): CurlHandle {
 }
 
 /**
- * Normalize fetched HTML to UTF-8. Falls back to a safe default source
- * encoding if detection is inconclusive, rather than passing false into
- * mb_convert_encoding (which would throw a TypeError).
+ * Normalize fetched HTML to UTF-8.
  */
 function normalizeFetchedHtml(string $html): string {
     $detected = mb_detect_encoding($html, 'UTF-8, ISO-8859-1', true);
@@ -218,17 +212,12 @@ function fetchHtml(string $url, int $ttl = CACHE_TTL_DETAIL, bool $bypassCache =
 
     $html = normalizeFetchedHtml($html);
     cacheSet($url, $html);
-
     return $html;
 }
 
 /**
  * Fetch many URLs in parallel (bounded concurrency), using the cache for
- * any URL that already has a fresh entry. Only cache misses hit the network,
- * and they do so concurrently rather than one-by-one.
- *
- * Returns [url => html]. URLs that ultimately fail fall back to a stale
- * cache entry if one exists, or are simply omitted from the result.
+ * any URL that already has a fresh entry.
  */
 function fetchHtmlBatch(array $urls, int $ttl, bool $bypassCache = false): array {
     $urls = array_values(array_unique($urls));
@@ -252,45 +241,41 @@ function fetchHtmlBatch(array $urls, int $ttl, bool $bypassCache = false): array
 
     $mh = curl_multi_init();
     if ($mh === false) {
-        // Fall back to sequential fetching rather than failing the whole batch.
         foreach ($toFetch as $url) {
             try {
                 $results[$url] = fetchHtml($url, $ttl, $bypassCache);
             } catch (RuntimeException $e) {
-                // Skip; caller treats a missing URL as "no data available".
+                continue;
             }
         }
         return $results;
     }
     curl_multi_setopt($mh, CURLMOPT_MAXCONNECTS, max(1, MAX_CONCURRENT_REQUESTS));
 
-    $handles = [];      // resource id => ['url' => string]
-    $queue = $toFetch;  // remaining URLs to enqueue
+    $handles = [];
+    $queue = $toFetch;
     $active = 0;
 
-    // Prime the pool up to the concurrency limit
     $enqueue = function () use (&$queue, &$handles, &$active, $mh) {
         while ($active < MAX_CONCURRENT_REQUESTS && !empty($queue)) {
             $url = array_shift($queue);
             try {
                 $ch = newCurlHandle($url);
             } catch (RuntimeException $e) {
-                continue; // skip URLs whose handle couldn't be created
+                continue;
             }
             curl_multi_add_handle($mh, $ch);
-            $id = (int) $ch;
+            $id = (int)$ch;
             $handles[$id] = ['url' => $url];
             $active++;
         }
     };
     $enqueue();
 
-    // Safety valve: bound total iterations so a misbehaving curl_multi
-    // implementation (or a stuck handle) can't spin this loop forever.
     $maxIterations = (count($toFetch) + MAX_CONCURRENT_REQUESTS) * 200;
     $iterations = 0;
-
     $running = null;
+
     do {
         $iterations++;
         if ($iterations > $maxIterations) {
@@ -300,3 +285,506 @@ function fetchHtmlBatch(array $urls, int $ttl, bool $bypassCache = false): array
         curl_multi_exec($mh, $running);
         if ($running > 0) {
             curl_multi_select($mh, 1.0);
+        }
+
+        while ($info = curl_multi_info_read($mh)) {
+            $ch = $info['handle'];
+            $id = (int)$ch;
+            $url = $handles[$id]['url'] ?? null;
+
+            if ($url !== null) {
+                $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                $error = curl_error($ch);
+                $content = curl_multi_getcontent($ch);
+
+                if (!$error && $httpCode === 200 && !empty($content)) {
+                    $html = normalizeFetchedHtml($content);
+                    cacheSet($url, $html);
+                    $results[$url] = $html;
+                } else {
+                    $stale = cacheGet($url, PHP_INT_MAX);
+                    if ($stale !== null) {
+                        $results[$url] = $stale;
+                    }
+                }
+            }
+
+            curl_multi_remove_handle($mh, $ch);
+            curl_close($ch);
+            unset($handles[$id]);
+            $active--;
+            $enqueue();
+        }
+    } while (($running > 0 || !empty($queue)) && $iterations <= $maxIterations);
+
+    curl_multi_close($mh);
+    return $results;
+}
+
+// ---------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------
+
+function makeXPath(string $html): DOMXPath {
+    $dom = new DOMDocument();
+    if (trim($html) !== '') {
+        $priorSetting = libxml_use_internal_errors(true);
+        $dom->loadHTML($html, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+        libxml_clear_errors();
+        libxml_use_internal_errors($priorSetting);
+    }
+    return new DOMXPath($dom);
+}
+
+function parseBeratungenHtml(string $html): array {
+    $beratungen = [];
+    $xpath = makeXPath($html);
+
+    $cards = $xpath->query('//div[contains(@class, "card") and contains(@class, "card-light")]');
+    foreach ($cards as $card) {
+        $titleNode = $xpath->query('.//button[contains(@class, "btn-link")]', $card);
+        $title = '';
+        if ($titleNode->length > 0) {
+            $buttonClone = $titleNode->item(0)->cloneNode(true);
+            $badges = $xpath->query('.//span[contains(@class, "smc-badges")]', $buttonClone);
+            foreach ($badges as $badge) {
+                $badge->parentNode->removeChild($badge);
+            }
+            $title = trim($buttonClone->nodeValue);
+        }
+
+        $sessionLinkNode = $xpath->query('.//a[contains(@title, "Details anzeigen")]/@href', $card);
+        $sessionUrl = $sessionLinkNode->length > 0 ? cleanHref($sessionLinkNode->item(0)->nodeValue) : '';
+
+        $beratungDocuments = [];
+        $docContainers = $xpath->query('.//div[contains(@class, "smc-dg-ds-1")]', $card);
+        foreach ($docContainers as $docContainer) {
+            $nameLink = $xpath->query('.//div[contains(@class, "smc-el-h")]/a', $docContainer);
+            if ($nameLink->length > 0) {
+                $docName = trim($nameLink->item(0)->nodeValue);
+                $docHref = $nameLink->item(0)->getAttribute('href');
+                if (!empty($docName) && !empty($docHref)) {
+                    $beratungDocuments[] = [
+                        'name' => cleanText($docName),
+                        'url' => cleanHref($docHref),
+                    ];
+                }
+            }
+        }
+
+        if (!empty($title)) {
+            $beratungen[] = [
+                'title' => cleanText($title),
+                'url' => $sessionUrl,
+                'documents' => $beratungDocuments,
+            ];
+        }
+    }
+
+    return $beratungen;
+}
+
+function parseDetailHtml(string $html): array {
+    $metadata = ['betreff' => '', 'vorlage' => '', 'aktenzeichen' => '', 'art' => ''];
+    $xpath = makeXPath($html);
+
+    $fieldMap = [
+        'betreff' => 'vobetr',
+        'vorlage' => 'voname',
+        'aktenzeichen' => 'voakz',
+        'art' => 'vovaname',
+    ];
+    foreach ($fieldMap as $key => $class) {
+        $node = $xpath->query("//div[contains(@class,\"$class\") and not(contains(@class,\"_title\"))]");
+        if ($node->length > 0) {
+            $metadata[$key] = trim($node->item(0)->nodeValue);
+        }
+    }
+
+    return $metadata;
+}
+
+function parseTagesordnungHtml(string $html): array {
+    $tops = [];
+    $xpath = makeXPath($html);
+
+    $topTitleNodes = $xpath->query('//*[contains(@class, "tobetr")]');
+    foreach ($topTitleNodes as $titleNode) {
+        $title = trim($titleNode->nodeValue);
+        if (empty($title)) continue;
+
+        $topNum = '';
+        $parent = $titleNode->parentNode;
+        $numNode = $xpath->query('.//*[contains(@class, "tofnum")]', $parent);
+        if ($numNode->length > 0) {
+            $topNum = trim($numNode->item(0)->nodeValue);
+        }
+
+        $vorlageUrl = '';
+        $vorlageLinkNode = $xpath->query(
+            './/a[contains(@class, "smc_datatype_vo") and contains(@class, "smc_field_voname")]',
+            $parent
+        );
+        if ($vorlageLinkNode->length > 0) {
+            $vorlageUrl = cleanHref($vorlageLinkNode->item(0)->getAttribute('href'));
+        }
+
+        $niederschriftUrls = [];
+        $allLinks = $xpath->query('.//a', $parent);
+        foreach ($allLinks as $link) {
+            $href = $link->getAttribute('href');
+            $text = trim($link->nodeValue);
+            if (preg_match('/niederschrift/i', $text . ' ' . $href)) {
+                $niederschriftUrls[] = cleanHref($href);
+            }
+        }
+
+        $tops[] = [
+            'title' => cleanText($title),
+            'num' => cleanText($topNum),
+            'vorlage_url' => $vorlageUrl,
+            'niederschrift_urls' => $niederschriftUrls,
+        ];
+    }
+
+    return $tops;
+}
+
+function parseListRows(string $html, int $maxEntries): array {
+    $xpath = makeXPath($html);
+    $rows = $xpath->query('//tr[contains(@class,"smc-t-r-l")]');
+
+    $items = [];
+    $count = 0;
+    foreach ($rows as $row) {
+        if ($count >= $maxEntries) {
+            break;
+        }
+
+        try {
+            $titleAttr = $xpath->query('descendant::td[contains(@class,"dovorgang")]/a/@title', $row);
+            $title = '';
+            if ($titleAttr->length > 0) {
+                $fullTitle = $titleAttr->item(0)->nodeValue;
+                $colonPos = strpos($fullTitle, ': ');
+                $title = $colonPos !== false ? substr($fullTitle, $colonPos + 2) : $fullTitle;
+            }
+
+            $linkNode = $xpath->query('descendant::td[contains(@class,"dovorgang")]/a/@href', $row);
+            $link = $linkNode->length > 0 ? $linkNode->item(0)->nodeValue : '';
+
+            $dateNode = $xpath->query('descendant::ul[contains(@class,"smc-detail-list")]/li[1]', $row);
+            $date = $dateNode->length > 0 ? trim($dateNode->item(0)->nodeValue) : '';
+
+            $tagNode = $xpath->query('descendant::td[contains(@class,"doart")]', $row);
+            $tag = $tagNode->length > 0 ? trim($tagNode->item(0)->nodeValue) : '';
+
+            $documents = [];
+            $docContainers = $xpath->query('descendant::td[contains(@class,"xxdocs")]//div[contains(@class,"smc-dg-ds-1")]', $row);
+            foreach ($docContainers as $docContainer) {
+                $nameLink = $xpath->query('.//div[contains(@class,"smc-el-h")]/a', $docContainer);
+                if ($nameLink->length > 0) {
+                    $docName = trim($nameLink->item(0)->nodeValue);
+                    $docHref = $nameLink->item(0)->getAttribute('href');
+                    $docDateNode = $xpath->query('.//ul[contains(@class,"smc-detail-list")]/li[1]', $docContainer);
+                    $docDate = $docDateNode->length > 0 ? trim($docDateNode->item(0)->nodeValue) : $date;
+
+                    if (!empty($docName) && !empty($docHref)) {
+                        $documents[] = [
+                            'name' => cleanText($docName),
+                            'url' => cleanHref($docHref),
+                            'date' => $docDate,
+                        ];
+                    }
+                }
+            }
+
+            if (!empty($title) && !empty($link)) {
+                $items[] = [
+                    'title' => cleanText($title),
+                    'link' => cleanHref($link),
+                    'date' => $date,
+                    'tag' => cleanText($tag),
+                    'documents' => $documents,
+                ];
+                $count++;
+            }
+        } catch (Exception $e) {
+            continue;
+        }
+    }
+
+    return $items;
+}
+
+function enrichItemsWithDetails(array $items, bool $bypassCache): array {
+    $detailUrls = array_column($items, 'link');
+    $detailHtmlByUrl = fetchHtmlBatch($detailUrls, CACHE_TTL_DETAIL, $bypassCache);
+
+    $detailMetaByUrl = [];
+    $kvonrByUrl = [];
+    $isSitzungByUrl = [];
+
+    foreach ($detailHtmlByUrl as $url => $html) {
+        $detailMetaByUrl[$url] = parseDetailHtml($html);
+        if (preg_match('/__kvonr=(\d+)/', $url, $m)) {
+            $kvonrByUrl[$url] = $m[1];
+        }
+        $isSitzungByUrl[$url] = (strpos($url, '/si') !== false);
+    }
+
+    $beratungenByKvonr = [];
+    $beratungenUrls = [];
+    foreach ($kvonrByUrl as $url => $kvonr) {
+        if (!$isSitzungByUrl[$url]) {
+            $beratungenUrls[BASE_URL . 'vo0053.asp?__kvonr=' . $kvonr] = $kvonr;
+        }
+    }
+    $beratungenHtmlByUrl = fetchHtmlBatch(array_keys($beratungenUrls), CACHE_TTL_DETAIL, $bypassCache);
+    foreach ($beratungenHtmlByUrl as $burl => $html) {
+        $kvonr = $beratungenUrls[$burl] ?? null;
+        if ($kvonr) {
+            $beratungenByKvonr[$kvonr] = parseBeratungenHtml($html);
+        }
+    }
+
+    $tagesordnungByUrl = [];
+    foreach ($detailHtmlByUrl as $url => $html) {
+        if ($isSitzungByUrl[$url]) {
+            $cacheKey = 'tagesordnung:' . sha1($url);
+            if (!$bypassCache) {
+                $cached = cacheGet($cacheKey, CACHE_TTL_DETAIL);
+                if ($cached !== null) {
+                    $decoded = json_decode($cached, true);
+                    if (is_array($decoded)) {
+                        $tagesordnungByUrl[$url] = $decoded;
+                        continue;
+                    }
+                }
+            }
+            $tagesordnung = parseTagesordnungHtml($html);
+            $tagesordnungByUrl[$url] = $tagesordnung;
+            cacheSet($cacheKey, json_encode($tagesordnung));
+        }
+    }
+
+    foreach ($items as &$item) {
+        $url = $item['link'];
+        $meta = $detailMetaByUrl[$url] ?? ['betreff' => '', 'vorlage' => '', 'aktenzeichen' => '', 'art' => ''];
+
+        if ($isSitzungByUrl[$url]) {
+            $tagesordnung = $tagesordnungByUrl[$url] ?? [];
+            $item['content'] = buildItemContent($meta, $item['documents'], [], $tagesordnung);
+        } else {
+            $kvonr = $kvonrByUrl[$url] ?? null;
+            $beratungen = $kvonr ? ($beratungenByKvonr[$kvonr] ?? []) : [];
+            $item['content'] = buildItemContent($meta, $item['documents'], $beratungen);
+        }
+    }
+    unset($item);
+
+    return $items;
+}
+
+function buildItemContent(array $meta, array $documents, array $beratungen, array $tagesordnung = []): string {
+    $parts = [];
+
+    $metadataLines = [];
+    if (!empty($meta['betreff'])) $metadataLines[] = '<strong>Betreff:</strong> ' . cleanText($meta['betreff']);
+    if (!empty($meta['vorlage'])) $metadataLines[] = '<strong>Vorlage:</strong> ' . cleanText($meta['vorlage']);
+    if (!empty($meta['aktenzeichen'])) $metadataLines[] = '<strong>Aktenzeichen:</strong> ' . cleanText($meta['aktenzeichen']);
+    if (!empty($meta['art'])) $metadataLines[] = '<strong>Art:</strong> ' . cleanText($meta['art']);
+    if (!empty($metadataLines)) {
+        $parts[] = '<div class="metadata" style="line-height: 1.2;">' . implode('<br>', $metadataLines) . '</div>' . PHP_EOL;
+    }
+
+    if (!empty($documents)) {
+        $docLines = ['<div class="documents"><strong>Dokumente:</strong><ul>'];
+        foreach ($documents as $doc) {
+            $docLines[] = sprintf(
+                '  <li><a href="%s">%s</a> <span class="date">(%s)</span></li>',
+                htmlspecialchars($doc['url'], ENT_XML1),
+                $doc['name'],
+                htmlspecialchars($doc['date'] ?? '', ENT_XML1, 'UTF-8')
+            );
+        }
+        $docLines[] = '</ul></div>';
+        $parts[] = implode(PHP_EOL, $docLines) . PHP_EOL;
+    }
+
+    if (!empty($beratungen)) {
+        $bLines = ['<div class="beratungen"><strong>Beratungen:</strong><ul>'];
+        foreach ($beratungen as $beratung) {
+            $bLines[] = sprintf('  <li><a href="%s">%s</a>', htmlspecialchars($beratung['url'], ENT_XML1), $beratung['title']);
+            if (!empty($beratung['documents'])) {
+                $bLines[] = '<ul>';
+                foreach ($beratung['documents'] as $doc) {
+                    $bLines[] = sprintf('    <li><a href="%s">%s</a></li>', htmlspecialchars($doc['url'], ENT_XML1), $doc['name']);
+                }
+                $bLines[] = '</ul>';
+            }
+            $bLines[] = '</li>';
+        }
+        $bLines[] = '</ul></div>';
+        $parts[] = implode(PHP_EOL, $bLines) . PHP_EOL;
+    }
+
+    if (!empty($tagesordnung)) {
+        $tLines = ['<div class="tagesordnung"><strong>Tagesordnung:</strong><ul>'];
+        foreach ($tagesordnung as $top) {
+            $topTitle = (!empty($top['num']) ? $top['num'] . ' - ' : '') . $top['title'];
+            $tLines[] = sprintf('  <li>%s', $topTitle);
+            if (!empty($top['vorlage_url'])) {
+                $tLines[] = sprintf(' <a href="%s">(Vorlage)</a>', htmlspecialchars($top['vorlage_url'], ENT_XML1));
+            }
+            foreach ($top['niederschrift_urls'] as $url) {
+                $tLines[] = sprintf(' <a href="%s">(Niederschrift)</a>', htmlspecialchars($url, ENT_XML1));
+            }
+            $tLines[] = '</li>';
+        }
+        $tLines[] = '</ul></div>';
+        $parts[] = implode(PHP_EOL, $tLines) . PHP_EOL;
+    }
+
+    return implode('', $parts);
+}
+
+function wrapCdata(string $content): string {
+    $escaped = str_replace(']]>', ']]]]><![CDATA[>', $content);
+    return '<![CDATA[' . $escaped . ']]>';
+}
+
+function toAtom(array $items): string {
+    $now = date('c');
+    $feedUrlXml = htmlspecialchars(FEED_URL, ENT_XML1);
+    $feedTitleXml = htmlspecialchars(FEED_TITLE, ENT_XML1);
+
+    $entries = '';
+    foreach ($items as $item) {
+        $date = $now;
+        if (!empty($item['date'])) {
+            $cleanDate = preg_replace('/[^\d.]/', '', $item['date']);
+            $dateObj = DateTime::createFromFormat('d.m.Y', $cleanDate)
+                ?: DateTime::createFromFormat('Y-m-d', $cleanDate)
+                ?: DateTime::createFromFormat('d/m/Y', $cleanDate);
+            if ($dateObj instanceof DateTime) {
+                $errors = DateTime::getLastErrors();
+                $hasIssues = $errors !== false && ($errors['warning_count'] > 0 || $errors['error_count'] > 0);
+                if (!$hasIssues) {
+                    $date = $dateObj->format('c');
+                }
+            }
+        }
+
+        $link = $item['link'] ?? '';
+        $title = $item['title'] ?? '';
+        $content = $item['content'] ?? '';
+        if ($link === '' || $title === '') {
+            continue;
+        }
+
+        $linkXml = htmlspecialchars($link, ENT_XML1);
+        $titleXml = $title;
+
+        $entry = "  <entry>\n"
+            . "    <id>{$linkXml}</id>\n"
+            . "    <title>{$titleXml}</title>\n"
+            . "    <link href=\"{$linkXml}\"/>\n"
+            . "    <updated>{$date}</updated>\n";
+
+        if (!empty($item['tag'])) {
+            $tagXml = htmlspecialchars($item['tag'], ENT_XML1);
+            $entry .= "    <category term=\"{$tagXml}\"/>\n";
+        }
+
+        $entry .= "    <content type=\"html\">" . wrapCdata($content) . "</content>\n"
+            . "  </entry>\n";
+
+        $entries .= $entry;
+    }
+
+    return <<<XML
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <id>{$feedUrlXml}</id>
+  <title>{$feedTitleXml}</title>
+  <link href="{$feedUrlXml}"/>
+  <updated>{$now}</updated>
+  <generator uri="https://github.com/FreshRSS/FreshRSS" version="1.0">FreshRSS Adapter</generator>
+  {$entries}</feed>
+XML;
+}
+
+function assertValidFeedXml(string $xml): void {
+    if (trim($xml) === '') {
+        throw new RuntimeException('Assembled feed is empty.');
+    }
+    $priorSetting = libxml_use_internal_errors(true);
+    libxml_clear_errors();
+    $dom = new DOMDocument();
+    $ok = $dom->loadXML($xml, LIBXML_NONET);
+    $errors = libxml_get_errors();
+    libxml_clear_errors();
+    libxml_use_internal_errors($priorSetting);
+
+    if (!$ok) {
+        $firstError = $errors[0]->message ?? 'unknown XML error';
+        throw new RuntimeException('Assembled feed is not well-formed XML: ' . trim($firstError));
+    }
+    if ($dom->documentElement === null || $dom->documentElement->localName !== 'feed') {
+        throw new RuntimeException('Assembled feed is missing its root <feed> element.');
+    }
+}
+
+// ---------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------
+
+try {
+    $feedCacheKey = 'feed:max-entries=' . $maxEntries;
+    $atom = $noCache ? null : cacheGet($feedCacheKey, CACHE_TTL_FEED);
+
+    if ($atom !== null) {
+        try {
+            assertValidFeedXml($atom);
+        } catch (RuntimeException $e) {
+            $atom = null;
+        }
+    }
+
+    if ($atom === null) {
+        $listHtml = fetchHtml(FEED_URL, CACHE_TTL_LIST, $noCache);
+        $items = parseListRows($listHtml, $maxEntries);
+        $items = enrichItemsWithDetails($items, $noCache);
+        $atom = toAtom($items);
+        assertValidFeedXml($atom);
+        cacheSet($feedCacheKey, $atom);
+    }
+
+    cacheCleanup(max(CACHE_TTL_LIST, CACHE_TTL_DETAIL, CACHE_TTL_FEED) * 3);
+
+    $etag = '"' . sha1($atom) . '"';
+    $lastModifiedTs = filemtime(cacheFilePath($feedCacheKey)) ?: time();
+    $lastModified = gmdate('D, d M Y H:i:s', $lastModifiedTs) . ' GMT';
+
+    header('Content-Type: application/atom+xml; charset=utf-8');
+    header('Cache-Control: public, max-age=' . CACHE_TTL_FEED);
+    header('ETag: ' . $etag);
+    header('Last-Modified: ' . $lastModified);
+
+    $clientEtag = $_SERVER['HTTP_IF_NONE_MATCH'] ?? null;
+    $clientSince = $_SERVER['HTTP_IF_MODIFIED_SINCE'] ?? null;
+    $notModified = ($clientEtag !== null && trim($clientEtag) === $etag)
+        || ($clientSince !== null && strtotime($clientSince) !== false && strtotime($clientSince) >= $lastModifiedTs);
+
+    if ($notModified) {
+        http_response_code(304);
+        exit;
+    }
+
+    echo $atom;
+} catch (RuntimeException $e) {
+    http_response_code(500);
+    header('Content-Type: text/plain');
+    echo 'Error: ' . $e->getMessage();
+}
