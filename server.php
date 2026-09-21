@@ -436,6 +436,40 @@ function parseDetailHtml(string $html): array {
 }
 
 /**
+ * Parse Tagesordnung (TOPs) from a Sitzung page.
+ * Extracts TOP titles (class="tobetr") and associated Vorlage links.
+ */
+function parseTagesordnungHtml(string $html): array {
+    $tops = [];
+    $xpath = makeXPath($html);
+
+    // Fetch all TOP titles
+    $topTitleNodes = $xpath->query('//*[contains(@class, "tobetr")]');
+    foreach ($topTitleNodes as $titleNode) {
+        $title = trim($titleNode->nodeValue);
+        if (empty($title)) continue;
+
+        // Find the associated Vorlage link (if exists)
+        $vorlageUrl = '';
+        $parent = $titleNode->parentNode;
+        $vorlageLinkNode = $xpath->query(
+            './/a[contains(@class, "smc_datatype_vo") and contains(@class, "smc_field_voname")]',
+            $parent
+        );
+        if ($vorlageLinkNode->length > 0) {
+            $vorlageUrl = cleanHref($vorlageLinkNode->item(0)->getAttribute('href'));
+        }
+
+        $tops[] = [
+            'title' => cleanText($title),
+            'vorlage_url' => $vorlageUrl,
+        ];
+    }
+
+    return $tops;
+}
+
+/**
  * Parse basic row-level data from the main listing page (title, link, date,
  * tag, inline documents). Does not touch detail/Beratungen pages — those are
  * resolved afterwards in a batched, concurrent pass.
@@ -512,42 +546,77 @@ function parseListRows(string $html, int $maxEntries): array {
  * all of them concurrently, then build the final content HTML for each item.
  */
 function enrichItemsWithDetails(array $items, bool $bypassCache): array {
-    // --- Phase 1: fetch all detail pages concurrently (cache-aware) ---
+    // --- Phase 1: Fetch all detail pages (cache-aware) ---
     $detailUrls = array_column($items, 'link');
     $detailHtmlByUrl = fetchHtmlBatch($detailUrls, CACHE_TTL_DETAIL, $bypassCache);
 
-    // Parse each detail page and extract its kvonr (needed for Beratungen)
+    // Parse metadata and detect Sitzung vs. Vorlage
     $detailMetaByUrl = [];
     $kvonrByUrl = [];
+    $isSitzungByUrl = [];
+
     foreach ($detailHtmlByUrl as $url => $html) {
         $detailMetaByUrl[$url] = parseDetailHtml($html);
         if (preg_match('/__kvonr=(\d+)/', $url, $m)) {
             $kvonrByUrl[$url] = $m[1];
         }
+        // Detect Sitzung by URL pattern (e.g., "si0057.asp")
+        $isSitzungByUrl[$url] = (strpos($url, 'si0057.asp') !== false);
     }
 
-    // --- Phase 2: fetch all Beratungen pages concurrently (cache-aware) ---
-    $beratungenUrlByKvonr = [];
-    foreach ($kvonrByUrl as $kvonr) {
-        $beratungenUrlByKvonr[$kvonr] = BASE_URL . 'vo0053.asp?__kvonr=' . $kvonr;
-    }
-    $beratungenHtmlByUrl = fetchHtmlBatch(array_values($beratungenUrlByKvonr), CACHE_TTL_DETAIL, $bypassCache);
-
+    // --- Phase 2: Fetch Beratungen for Vorlage entries ---
     $beratungenByKvonr = [];
-    foreach ($beratungenUrlByKvonr as $kvonr => $burl) {
-        if (isset($beratungenHtmlByUrl[$burl])) {
-            $beratungenByKvonr[$kvonr] = parseBeratungenHtml($beratungenHtmlByUrl[$burl]);
+    $beratungenUrls = [];
+    foreach ($kvonrByUrl as $url => $kvonr) {
+        if (!$isSitzungByUrl[$url]) {
+            $beratungenUrls[BASE_URL . 'vo0053.asp?__kvonr=' . $kvonr] = $kvonr;
+        }
+    }
+    $beratungenHtmlByUrl = fetchHtmlBatch(array_keys($beratungenUrls), CACHE_TTL_DETAIL, $bypassCache);
+    foreach ($beratungenHtmlByUrl as $burl => $html) {
+        $kvonr = $beratungenUrls[$burl] ?? null;
+        if ($kvonr) {
+            $beratungenByKvonr[$kvonr] = parseBeratungenHtml($html);
         }
     }
 
-    // --- Phase 3: build final content for each item ---
+    // --- Phase 2.5: Cache and fetch Tagesordnung for Sitzung entries ---
+    $tagesordnungByUrl = [];
+    foreach ($detailHtmlByUrl as $url => $html) {
+        if ($isSitzungByUrl[$url]) {
+            // Cache key for parsed Tagesordnung
+            $cacheKey = 'tagesordnung:' . sha1($url);
+            if (!$bypassCache) {
+                $cached = cacheGet($cacheKey, CACHE_TTL_DETAIL);
+                if ($cached !== null) {
+                    $decoded = json_decode($cached, true);
+                    if (is_array($decoded)) {
+                        $tagesordnungByUrl[$url] = $decoded;
+                        continue;
+                    }
+                    // Fall through and re-parse on decode failure
+                }
+            }
+            // Parse and cache Tagesordnung (using JSON)
+            $tagesordnung = parseTagesordnungHtml($html);
+            $tagesordnungByUrl[$url] = $tagesordnung;
+            cacheSet($cacheKey, json_encode($tagesordnung));
+        }
+    }
+
+    // --- Phase 3: Build final content for each item ---
     foreach ($items as &$item) {
         $url = $item['link'];
         $meta = $detailMetaByUrl[$url] ?? ['betreff' => '', 'vorlage' => '', 'aktenzeichen' => '', 'art' => ''];
-        $kvonr = $kvonrByUrl[$url] ?? null;
-        $beratungen = $kvonr !== null ? ($beratungenByKvonr[$kvonr] ?? []) : [];
 
-        $item['content'] = buildItemContent($meta, $item['documents'], $beratungen);
+        if ($isSitzungByUrl[$url]) {
+            $tagesordnung = $tagesordnungByUrl[$url] ?? [];
+            $item['content'] = buildItemContent($meta, $item['documents'], [], $tagesordnung);
+        } else {
+            $kvonr = $kvonrByUrl[$url] ?? null;
+            $beratungen = $kvonr ? ($beratungenByKvonr[$kvonr] ?? []) : [];
+            $item['content'] = buildItemContent($meta, $item['documents'], $beratungen);
+        }
     }
     unset($item);
 
@@ -557,7 +626,7 @@ function enrichItemsWithDetails(array $items, bool $bypassCache): array {
 /**
  * Build the HTML content block for a single feed entry.
  */
-function buildItemContent(array $meta, array $documents, array $beratungen): string {
+function buildItemContent(array $meta, array $documents, array $beratungen, array $tagesordnung = []): string {
     $parts = [];
 
     $parts[] = '<div class="metadata" style="line-height: 1.2;">';
@@ -606,6 +675,19 @@ function buildItemContent(array $meta, array $documents, array $beratungen): str
         }
         $bLines[] = '</ul></div>';
         $parts[] = implode(PHP_EOL, $bLines) . PHP_EOL;
+    }
+
+    if (!empty($tagesordnung)) {
+        $tLines = ['<div class="tagesordnung"><strong>Tagesordnung:</strong><ul>'];
+        foreach ($tagesordnung as $top) {
+            $tLines[] = sprintf('  <li>%s', $top['title']);
+            if (!empty($top['vorlage_url'])) {
+                $tLines[] = sprintf(' <a href="%s">(Vorlage)</a>', htmlspecialchars($top['vorlage_url'], ENT_XML1));
+            }
+            $tLines[] = '</li>';
+        }
+        $tLines[] = '</ul></div>';
+        $parts[] = implode(PHP_EOL, $tLines) . PHP_EOL;
     }
 
     return implode('', $parts);
@@ -725,11 +807,21 @@ try {
     $feedCacheKey = 'feed:max-entries=' . $maxEntries;
     $atom = $noCache ? null : cacheGet($feedCacheKey, CACHE_TTL_FEED);
 
+    // Validate cached feed on hit
+    if ($atom !== null) {
+        try {
+            assertValidFeedXml($atom);
+        } catch (RuntimeException $e) {
+            $atom = null; // Treat corrupt cache as a miss
+        }
+    }
+
     if ($atom === null) {
         $listHtml = fetchHtml(FEED_URL, CACHE_TTL_LIST, $noCache);
         $items = parseListRows($listHtml, $maxEntries);
         $items = enrichItemsWithDetails($items, $noCache);
         $atom = toAtom($items);
+        assertValidFeedXml($atom); // Validate before caching
         cacheSet($feedCacheKey, $atom);
     }
 
