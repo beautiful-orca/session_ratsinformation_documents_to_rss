@@ -5,6 +5,12 @@
 // Optional: ?max-entries=20 to limit the number of entries (default: 20)
 // Optional: ?no-cache=1 to bypass the cache for this request
 
+// Nothing PHP emits on its own (deprecation notices, warnings) may reach the
+// client: a single stray line in front of the XML makes the feed unparseable.
+// Diagnostics go to the log file instead, see logEvent().
+ini_set('display_errors', '0');
+ob_start();
+
 const FEED_URL = 'https://sessionnet.owl-it.de/duisburg/bi/do0040.asp';
 const FEED_TITLE = 'Ratsinformation Duisburg';
 const BASE_URL = 'https://sessionnet.owl-it.de/duisburg/bi/';
@@ -47,8 +53,17 @@ function ensureCacheDir(): bool {
     return false;
 }
 
-function cacheFilePath(string $url): string {
-    return CACHE_DIR . '/' . sha1($url) . '.cache';
+/**
+ * Name a cache entry by purpose and input: "page_<sha1>", "feed_<sha1>",
+ * "tagesordnung_<sha1>". The prefix keeps the cache directory readable, the
+ * hash keeps the file name safe whatever the input contains.
+ */
+function cacheKey(string $prefix, string $input): string {
+    return $prefix . '_' . sha1($input);
+}
+
+function cacheFilePath(string $key): string {
+    return CACHE_DIR . '/' . $key . '.cache';
 }
 
 /**
@@ -73,6 +88,32 @@ function cacheGet(string $key, int $ttl): ?string {
         return null;
     }
     return $data;
+}
+
+/**
+ * Like cacheGet(), but also reports the entry's mtime, so whoever serves the
+ * value can set Last-Modified to exactly the version being sent instead of
+ * re-statting the path and possibly picking up a newer write.
+ *
+ * @return array{value: string, mtime: int}|null
+ */
+function cacheGetWithAge(string $key, int $ttl): ?array {
+    if ($ttl <= 0) {
+        return null;
+    }
+    $path = cacheFilePath($key);
+    if (!is_file($path) || !is_readable($path)) {
+        return null;
+    }
+    $mtime = @filemtime($path);
+    if ($mtime === false || (time() - $mtime) > $ttl) {
+        return null;
+    }
+    $data = @file_get_contents($path);
+    if ($data === false || $data === '') {
+        return null;
+    }
+    return ['value' => $data, 'mtime' => $mtime];
 }
 
 /**
@@ -113,6 +154,70 @@ function cacheCleanup(int $maxAge): void {
         $mtime = @filemtime($file);
         if ($mtime === false || ($now - $mtime) > $maxAge) {
             @unlink($file);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------
+
+// Diagnostics go to a file next to the cache, size-rotated so the script can
+// run unattended: once the active file reaches LOG_MAX_BYTES it becomes .1, the
+// older rotations shift up, and anything past LOG_KEEP is dropped. Only
+// problems and feed builds are logged — a cache hit writes nothing.
+const LOG_MAX_BYTES = 1048576; // 1 MiB per file
+const LOG_KEEP      = 3;       // rotated files kept, newest first: .1 .. .3
+
+function logFilePath(): string {
+    return CACHE_DIR . '/logs/adapter.log';
+}
+
+function rotateLogFile(): void {
+    $file = logFilePath();
+    clearstatcache(true, $file);
+    if (!is_file($file) || @filesize($file) < LOG_MAX_BYTES) {
+        return;
+    }
+    for ($i = LOG_KEEP - 1; $i >= 1; $i--) {
+        if (is_file($file . '.' . $i)) {
+            @rename($file . '.' . $i, $file . '.' . ($i + 1));
+        }
+    }
+    @rename($file, $file . '.1');
+}
+
+/**
+ * Append one diagnostic line. Best-effort only: logging must never throw,
+ * print, or otherwise disturb the feed response, so every IO call is
+ * suppressed and failures are silently ignored.
+ */
+function logEvent(string $level, string $message): void {
+    $file = logFilePath();
+    $dir = dirname($file);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0775, true);
+    }
+    rotateLogFile();
+
+    $line = sprintf(
+        "[%s] %s %s\n",
+        date('c'),
+        $level,
+        str_replace(["\r", "\n"], ' ', $message)
+    );
+    @file_put_contents($file, $line, FILE_APPEND | LOCK_EX);
+}
+
+/**
+ * Throw away whatever PHP wrote into the output buffer (deprecation notices
+ * from curl_close() on PHP 8.5+, warnings). Safe to call even when no buffer
+ * of ours is active.
+ */
+function discardBufferedOutput(): void {
+    while (ob_get_level() > 0) {
+        if (!@ob_end_clean()) {
+            break;
         }
     }
 }
@@ -176,20 +281,59 @@ function newCurlHandle(string $url): CurlHandle {
 
 /**
  * Normalize fetched HTML to UTF-8.
+ *
+ * Deliberately does not use mbstring: the php:cli-alpine image ships without
+ * it, and the mb_* calls here aborted every request with "Call to undefined
+ * function". Valid UTF-8 (what Sessionnet serves today) passes through
+ * untouched; anything else is decoded with iconv using the charset the page
+ * declares, falling back to Windows-1252 — the encoding these ASP pages used
+ * before they moved to UTF-8.
  */
 function normalizeFetchedHtml(string $html): string {
-    $detected = mb_detect_encoding($html, 'UTF-8, ISO-8859-1', true);
-    $sourceEncoding = $detected !== false ? $detected : 'ISO-8859-1';
-    $converted = @mb_convert_encoding($html, 'UTF-8', $sourceEncoding);
-    return $converted !== false ? $converted : $html;
+    if (preg_match('//u', $html) === 1) {
+        return $html;
+    }
+
+    $charset = 'Windows-1252';
+    if (preg_match('/<meta[^>]+charset=["\']?([\w-]+)/i', $html, $m) === 1) {
+        $declared = strtoupper($m[1]);
+        // A page that declares UTF-8 but is not valid UTF-8 was encoded badly
+        // upstream; 1252 is the better guess than trusting the label.
+        if ($declared !== 'UTF-8') {
+            $charset = $declared;
+        }
+    }
+
+    $converted = @iconv($charset, 'UTF-8//TRANSLIT', $html);
+    return is_string($converted) && $converted !== '' ? $converted : $html;
+}
+
+/**
+ * Detect Sessionnet's error page.
+ *
+ * A missing or expired record is not answered with a bare 404: the server
+ * redirects to error.asp and serves that page with HTTP 200 and "Fehlermeldung"
+ * inside the normal layout. Left alone, such a page is stored as a detail page
+ * and parsed into empty metadata, and on the list page it yields zero rows —
+ * an empty feed that still passes XML validation. The status and the final URL
+ * are the reliable signals; the marker catches the page should it ever come
+ * back from a different location.
+ */
+function isSessionnetErrorPage(string $html, string $effectiveUrl = ''): bool {
+    if ($effectiveUrl !== '' && preg_match('/\/error\.asp(\?|$)/i', $effectiveUrl) === 1) {
+        return true;
+    }
+    return str_contains($html, 'Fehlermeldung');
 }
 
 /**
  * Fetch a single URL, transparently using the local cache.
  */
 function fetchHtml(string $url, int $ttl = CACHE_TTL_DETAIL, bool $bypassCache = false): string {
+    $pageKey = cacheKey('page', $url);
+
     if (!$bypassCache) {
-        $cached = cacheGet($url, $ttl);
+        $cached = cacheGet($pageKey, $ttl);
         if ($cached !== null) {
             return $cached;
         }
@@ -199,19 +343,38 @@ function fetchHtml(string $url, int $ttl = CACHE_TTL_DETAIL, bool $bypassCache =
     $html = curl_exec($ch);
     $error = curl_error($ch);
     $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $effectiveUrl = (string)curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
     curl_close($ch);
 
-    if ($error || $httpCode !== 200 || empty($html)) {
-        $stale = cacheGet($url, PHP_INT_MAX);
+    // Everything that must not be treated as page content, in the order the
+    // evidence becomes available.
+    $reason = '';
+    if ($error) {
+        $reason = $error;
+    } elseif ($httpCode !== 200) {
+        $reason = "HTTP error: $httpCode";
+    } elseif (empty($html)) {
+        $reason = 'Empty response';
+    } elseif (isSessionnetErrorPage($html, $effectiveUrl)) {
+        $reason = "Sessionnet error page (HTTP $httpCode)";
+    }
+
+    if ($reason !== '') {
+        $stale = cacheGet($pageKey, PHP_INT_MAX);
+        logEvent('WARN', sprintf(
+            'page unavailable for %s: %s%s',
+            $url,
+            $reason,
+            $stale !== null ? ' (served stale copy)' : ''
+        ));
         if ($stale !== null) {
             return $stale;
         }
-        $reason = $error ?: ($httpCode !== 200 ? "HTTP error: $httpCode" : 'Empty response');
         throw new RuntimeException($reason . ' for URL: ' . $url);
     }
 
     $html = normalizeFetchedHtml($html);
-    cacheSet($url, $html);
+    cacheSet($pageKey, $html);
     return $html;
 }
 
@@ -226,7 +389,7 @@ function fetchHtmlBatch(array $urls, int $ttl, bool $bypassCache = false): array
 
     foreach ($urls as $url) {
         if (!$bypassCache) {
-            $cached = cacheGet($url, $ttl);
+            $cached = cacheGet(cacheKey('page', $url), $ttl);
             if ($cached !== null) {
                 $results[$url] = $cached;
                 continue;
@@ -294,15 +457,38 @@ function fetchHtmlBatch(array $urls, int $ttl, bool $bypassCache = false): array
 
             if ($url !== null) {
                 $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                $error = curl_error($ch);
+                $effectiveUrl = (string)curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
                 $content = curl_multi_getcontent($ch);
+                // A transport failure surfaces in the CURLcode of the finished
+                // transfer, which curl_error() does not report on a multi handle.
+                $result = $info['result'] ?? CURLE_OK;
+                $error = $result !== CURLE_OK
+                    ? (curl_strerror($result) ?? ('cURL error ' . $result))
+                    : '';
 
-                if (!$error && $httpCode === 200 && !empty($content)) {
+                $reason = '';
+                if ($error !== '') {
+                    $reason = $error;
+                } elseif ($httpCode !== 200) {
+                    $reason = 'HTTP error: ' . $httpCode;
+                } elseif (empty($content)) {
+                    $reason = 'Empty response';
+                } elseif (isSessionnetErrorPage($content, $effectiveUrl)) {
+                    $reason = 'Sessionnet error page (HTTP ' . $httpCode . ')';
+                }
+
+                if ($reason === '') {
                     $html = normalizeFetchedHtml($content);
-                    cacheSet($url, $html);
+                    cacheSet(cacheKey('page', $url), $html);
                     $results[$url] = $html;
                 } else {
-                    $stale = cacheGet($url, PHP_INT_MAX);
+                    $stale = cacheGet(cacheKey('page', $url), PHP_INT_MAX);
+                    logEvent('WARN', sprintf(
+                        'page unavailable for %s: %s%s',
+                        $url,
+                        $reason,
+                        $stale !== null ? ' (served stale copy)' : ''
+                    ));
                     if ($stale !== null) {
                         $results[$url] = $stale;
                     }
@@ -518,45 +704,58 @@ function parseListRows(string $html, int $maxEntries): array {
 }
 
 function enrichItemsWithDetails(array $items, bool $bypassCache): array {
+    // The Beratungen URL comes from the detail URL (__kvonr), not from the
+    // fetched HTML, so both can be resolved in one batch and fill the same
+    // connection slots instead of waiting for a second round trip.
     $detailUrls = array_column($items, 'link');
-    $detailHtmlByUrl = fetchHtmlBatch($detailUrls, CACHE_TTL_DETAIL, $bypassCache);
-
-    $detailMetaByUrl = [];
     $kvonrByUrl = [];
     $isSitzungByUrl = [];
+    $beratungenUrls = [];
 
-    foreach ($detailHtmlByUrl as $url => $html) {
-        $detailMetaByUrl[$url] = parseDetailHtml($html);
+    foreach ($detailUrls as $url) {
         if (preg_match('/__kvonr=(\d+)/', $url, $m)) {
             $kvonrByUrl[$url] = $m[1];
         }
         $isSitzungByUrl[$url] = (strpos($url, '/si') !== false);
+        if (!$isSitzungByUrl[$url] && isset($kvonrByUrl[$url])) {
+            $beratungenUrls[BASE_URL . 'vo0053.asp?__kvonr=' . $kvonrByUrl[$url]] = $kvonrByUrl[$url];
+        }
+    }
+
+    $htmlByUrl = fetchHtmlBatch(
+        array_merge($detailUrls, array_keys($beratungenUrls)),
+        CACHE_TTL_DETAIL,
+        $bypassCache
+    );
+
+    $detailHtmlByUrl = [];
+    $detailMetaByUrl = [];
+    foreach ($detailUrls as $url) {
+        if (!isset($htmlByUrl[$url])) {
+            continue;
+        }
+        $detailHtmlByUrl[$url] = $htmlByUrl[$url];
+        $detailMetaByUrl[$url] = parseDetailHtml($htmlByUrl[$url]);
     }
 
     $beratungenByKvonr = [];
-    $beratungenUrls = [];
-    foreach ($kvonrByUrl as $url => $kvonr) {
-        if (!$isSitzungByUrl[$url]) {
-            $beratungenUrls[BASE_URL . 'vo0053.asp?__kvonr=' . $kvonr] = $kvonr;
-        }
-    }
-    $beratungenHtmlByUrl = fetchHtmlBatch(array_keys($beratungenUrls), CACHE_TTL_DETAIL, $bypassCache);
-    foreach ($beratungenHtmlByUrl as $burl => $html) {
-        $kvonr = $beratungenUrls[$burl] ?? null;
-        if ($kvonr) {
-            $beratungenByKvonr[$kvonr] = parseBeratungenHtml($html);
+    foreach ($beratungenUrls as $burl => $kvonr) {
+        if (isset($htmlByUrl[$burl])) {
+            $beratungenByKvonr[$kvonr] = parseBeratungenHtml($htmlByUrl[$burl]);
         }
     }
 
     $tagesordnungByUrl = [];
     foreach ($detailHtmlByUrl as $url => $html) {
         if ($isSitzungByUrl[$url]) {
-            $cacheKey = 'tagesordnung:' . sha1($url);
+            $cacheKey = cacheKey('tagesordnung', $url);
             if (!$bypassCache) {
                 $cached = cacheGet($cacheKey, CACHE_TTL_DETAIL);
                 if ($cached !== null) {
                     $decoded = json_decode($cached, true);
-                    if (is_array($decoded)) {
+                    // An empty agenda is never useful, so it is treated as a
+                    // miss and re-parsed rather than served for 24 hours.
+                    if (is_array($decoded) && $decoded !== []) {
                         $tagesordnungByUrl[$url] = $decoded;
                         continue;
                     }
@@ -564,7 +763,13 @@ function enrichItemsWithDetails(array $items, bool $bypassCache): array {
             }
             $tagesordnung = parseTagesordnungHtml($html);
             $tagesordnungByUrl[$url] = $tagesordnung;
-            cacheSet($cacheKey, json_encode($tagesordnung));
+            if ($tagesordnung !== []) {
+                cacheSet($cacheKey, json_encode($tagesordnung));
+            } else {
+                // Either genuinely empty or the markup moved — caching either
+                // for a day would hide the difference, so it stays a miss.
+                logEvent('WARN', sprintf('no Tagesordnung extracted from %s', $url));
+            }
         }
     }
 
@@ -737,54 +942,137 @@ function assertValidFeedXml(string $xml): void {
 }
 
 // ---------------------------------------------------------------------
+// Response helpers
+// ---------------------------------------------------------------------
+
+/**
+ * Send the feed, honoring conditional requests. Anything PHP wrote into the
+ * output buffer is discarded first: it would land in front of the XML and make
+ * the feed unparseable.
+ */
+function sendFeed(string $atom, int $mtime): void {
+    discardBufferedOutput();
+
+    $etag = '"' . sha1($atom) . '"';
+    header('Content-Type: application/atom+xml; charset=utf-8');
+    header('Cache-Control: public, max-age=' . CACHE_TTL_FEED);
+    header('ETag: ' . $etag);
+    header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $mtime) . ' GMT');
+
+    $clientEtag = $_SERVER['HTTP_IF_NONE_MATCH'] ?? null;
+    $clientSince = $_SERVER['HTTP_IF_MODIFIED_SINCE'] ?? null;
+    $notModified = ($clientEtag !== null && trim($clientEtag) === $etag)
+        || ($clientSince !== null && strtotime($clientSince) !== false && strtotime($clientSince) >= $mtime);
+
+    if ($notModified) {
+        http_response_code(304);
+        return;
+    }
+
+    echo $atom;
+}
+
+/**
+ * Answer with a plain-text error. The one place that knows the buffer must be
+ * dropped before headers, shared by the shutdown handler and the catch block.
+ */
+function sendError(int $status, string $message): void {
+    discardBufferedOutput();
+    http_response_code($status);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo $message;
+}
+
+// ---------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------
 
-try {
-    $feedCacheKey = 'feed:max-entries=' . $maxEntries;
-    $atom = $noCache ? null : cacheGet($feedCacheKey, CACHE_TTL_FEED);
+// A fatal error bypasses the try/catch below; log it and still answer with a
+// readable message instead of a truncated body.
+register_shutdown_function(function () {
+    $error = error_get_last();
+    if ($error !== null && in_array($error['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR], true)) {
+        logEvent('ERROR', 'fatal: ' . $error['message'] . ' in ' . $error['file'] . ':' . $error['line']);
+        // If the body is already on the wire, appending anything would corrupt a
+        // response the client may have received intact; the log line is all we
+        // can add at that point.
+        if (!headers_sent()) {
+            sendError(500, 'Error: ' . $error['message']);
+        }
+    }
+});
 
-    if ($atom !== null) {
-        try {
-            assertValidFeedXml($atom);
-        } catch (RuntimeException $e) {
-            $atom = null;
+try {
+    $feedCacheKey = cacheKey('feed', 'max-entries=' . $maxEntries);
+    $atom = null;
+    $feedMtime = time();
+
+    if (!$noCache) {
+        $cachedFeed = cacheGetWithAge($feedCacheKey, CACHE_TTL_FEED);
+        if ($cachedFeed !== null) {
+            try {
+                assertValidFeedXml($cachedFeed['value']);
+                $atom = $cachedFeed['value'];
+                $feedMtime = $cachedFeed['mtime'];
+            } catch (RuntimeException $e) {
+                logEvent('WARN', 'discarding cached feed: ' . $e->getMessage());
+            }
         }
     }
 
     if ($atom === null) {
         $listHtml = fetchHtml(FEED_URL, CACHE_TTL_LIST, $noCache);
         $items = parseListRows($listHtml, $maxEntries);
-        $items = enrichItemsWithDetails($items, $noCache);
-        $atom = toAtom($items);
-        assertValidFeedXml($atom);
-        cacheSet($feedCacheKey, $atom);
+
+        if ($items === []) {
+            // Zero rows means the list page is not what we expect: a marker
+            // moved, or an error page came back with HTTP 200. An empty feed
+            // looks like a valid feed, so never build or cache one — prefer an
+            // old copy, otherwise fail loudly.
+            logEvent('WARN', 'no entries parsed from the list page; markup may have changed');
+            $staleFeed = cacheGetWithAge($feedCacheKey, PHP_INT_MAX);
+            if ($staleFeed === null) {
+                throw new RuntimeException('No entries could be parsed from the list page.');
+            }
+            assertValidFeedXml($staleFeed['value']);
+            logEvent('WARN', 'served stale feed instead of an empty one');
+            $atom = $staleFeed['value'];
+            $feedMtime = $staleFeed['mtime'];
+        } else {
+            $items = enrichItemsWithDetails($items, $noCache);
+            $atom = toAtom($items);
+            assertValidFeedXml($atom);
+            cacheSet($feedCacheKey, $atom);
+
+            // Advertise the mtime of the file we just wrote, not the moment the
+            // request started: a later cache hit serves that same mtime, and a
+            // mismatch would make If-Modified-Since never match.
+            $feedMtime = @filemtime(cacheFilePath($feedCacheKey)) ?: time();
+
+            // One line per successful rebuild answers "is content flowing?"
+            // without having to inspect the feed itself.
+            $documentCount = 0;
+            foreach ($items as $item) {
+                $documentCount += count($item['documents'] ?? []);
+            }
+            logEvent('INFO', sprintf(
+                'feed rebuilt: max-entries=%d entries=%d documents=%d',
+                $maxEntries,
+                count($items),
+                $documentCount
+            ));
+        }
     }
 
     cacheCleanup(max(CACHE_TTL_LIST, CACHE_TTL_DETAIL, CACHE_TTL_FEED) * 3);
 
-    $etag = '"' . sha1($atom) . '"';
-    $lastModifiedTs = filemtime(cacheFilePath($feedCacheKey)) ?: time();
-    $lastModified = gmdate('D, d M Y H:i:s', $lastModifiedTs) . ' GMT';
-
-    header('Content-Type: application/atom+xml; charset=utf-8');
-    header('Cache-Control: public, max-age=' . CACHE_TTL_FEED);
-    header('ETag: ' . $etag);
-    header('Last-Modified: ' . $lastModified);
-
-    $clientEtag = $_SERVER['HTTP_IF_NONE_MATCH'] ?? null;
-    $clientSince = $_SERVER['HTTP_IF_MODIFIED_SINCE'] ?? null;
-    $notModified = ($clientEtag !== null && trim($clientEtag) === $etag)
-        || ($clientSince !== null && strtotime($clientSince) !== false && strtotime($clientSince) >= $lastModifiedTs);
-
-    if ($notModified) {
-        http_response_code(304);
-        exit;
-    }
-
-    echo $atom;
-} catch (RuntimeException $e) {
-    http_response_code(500);
-    header('Content-Type: text/plain');
-    echo 'Error: ' . $e->getMessage();
+    sendFeed($atom, $feedMtime);
+} catch (Throwable $e) {
+    logEvent('ERROR', sprintf(
+        'request failed for max-entries=%d: %s: %s',
+        $maxEntries,
+        get_class($e),
+        $e->getMessage()
+    ));
+    sendError(500, 'Error: ' . $e->getMessage());
 }

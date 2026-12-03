@@ -20,8 +20,10 @@ A **PHP script** that fetches the latest documents and consultations from [Sessi
 
 ## 📋 **Requirements**
 
-- **PHP 7.4+** (with `DOMDocument`, `cURL`, and `DateTime` support).
+- **PHP 8.0+** (with `DOMDocument`, `cURL`, and `DateTime` support).
 - **cURL extension** enabled.
+- **No `mbstring` required** — UTF-8 normalization uses `iconv`, which is why
+  the bare `php:cli-alpine` image works.
 - **Network access** to [Sessionnet Duisburg](https://sessionnet.owl-it.de/duisburg/bi/).
 
 ---
@@ -84,6 +86,30 @@ For integration with **FreshRSS**:
 - **HTTP Caching**: Supports ETag and Last-Modified headers for efficient polling by RSS readers.
 - **Error Handling**: Gracefully falls back to stale cache data on fetch failures.
 - **XML Validation**: The generated Atom feed is validated before output to ensure well-formed XML.
+
+---
+
+## 📝 **Logging**
+
+Problems and feed rebuilds are logged to `logs/adapter.log` inside the cache
+directory (e.g. `/tmp/sessionnet_duisburg_cache/logs/adapter.log`). A cache hit
+writes nothing, so the file only grows when a feed is rebuilt or something goes
+wrong.
+
+```
+[2026-12-03T08:29:21+00:00] INFO feed rebuilt: max-entries=20 entries=14 documents=22
+[2026-12-03T08:31:02+00:00] WARN page unavailable for https://sessionnet.owl-it.de/duisburg/bi/vo0043.asp?__kvonr=12345: Sessionnet error page (HTTP 200)
+```
+
+Warnings name the URL and the reason: a transport error, `HTTP error: 500`,
+`Empty response`, or `Sessionnet error page (HTTP 200)` — Sessionnet answers a
+missing record with a redirect to `error.asp` served as HTTP 200, whose layout
+would otherwise be stored and parsed as content. Pages that fail are served from
+a stale cache copy when one exists, and a list page that yields no entries never
+becomes an empty feed: the last good feed is served instead, or the request
+fails loudly. The log rotates itself at 1 MiB per file and keeps three rotations
+(`adapter.log.1` … `adapter.log.3`); the oldest is dropped. Tune with
+`LOG_MAX_BYTES` / `LOG_KEEP`.
 
 ---
 
