@@ -41,6 +41,13 @@ services:
     restart: unless-stopped
     volumes:
       - ./server.php:/app/server.php
+      - sessionnet_cache:/tmp/sessionnet_duisburg_cache
+    environment:
+      ADAPTER_CACHE_DIR: /tmp/sessionnet_duisburg_cache
+      # The built-in server is single-threaded by default; with the rebuild
+      # lock in server.php, a few workers let other requests be served from
+      # the cache while one rebuild is running.
+      PHP_CLI_SERVER_WORKERS: '4'
     working_dir: /app
     command: php -S 0.0.0.0:3457 server.php
     #ports:
@@ -48,4 +55,6 @@ services:
 
 volumes:
   data:
+    driver: local
+  sessionnet_cache:
     driver: local

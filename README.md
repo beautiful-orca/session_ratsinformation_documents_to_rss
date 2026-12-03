@@ -8,10 +8,10 @@ A **PHP script** that fetches the latest documents and consultations from [Sessi
 
 - **Data Fetching**: Automatically retrieves documents and consultations from Sessionnet Duisburg.
 - **Atom Feed Generation**: Converts data into a structured, standards-compliant **Atom feed**.
-- **Configurable Limits**: Set `max-entries` via URL parameter (default: `20`).
+- **Configurable Limits**: Set `max-entries` via URL parameter (default: `20`, capped at `100`).
 - **Intelligent Processing**: Handles text cleaning, URL normalization, and metadata extraction.
 - **Robust Caching**:
-  - File-based cache with automatic storage in `sys_get_temp_dir()/sessionnet_duisburg_cache`.
+  - File-based cache, stored in `sys_get_temp_dir()/sessionnet_duisburg_cache` or in the directory named by the `ADAPTER_CACHE_DIR` environment variable (the Docker setup mounts a persistent volume there, so the cache survives container restarts).
   - Smart TTL: 55 minutes for the main list page, 24 hours for detail and "Beratungen" pages.
   - Graceful fallback to stale cache on fetch failures.
   - Manual cache bypass with `?no-cache=1`.
@@ -43,7 +43,7 @@ A **PHP script** that fetches the latest documents and consultations from [Sessi
 
 | Parameter     | Description                     | Example                     |
 | ------------- | ------------------------------- | --------------------------- |
-| `max-entries` | Limit the number of feed items. | `server.php?max-entries=10` |
+| `max-entries` | Limit the number of feed items (max `100`). | `server.php?max-entries=10` |
 | `no-cache`    | Force a fresh fetch.            | `server.php?no-cache=1`     |
 
 
@@ -72,11 +72,12 @@ For integration with **FreshRSS**:
 ## ⚙️ **Configuration**
 
 
-| Variable      | Description                            | Default                                     |
-| ------------- | -------------------------------------- | ------------------------------------------- |
-| `BASE_URL`    | Base URL for Sessionnet Duisburg.      | `https://sessionnet.owl-it.de/duisburg/bi/` |
-| `FEED_TITLE`  | Title of the generated Atom feed.      | `Ratsinformation Duisburg`                  |
-| `max-entries` | Maximum number of entries in the feed. | `20` (adjustable via URL parameter)         |
+| Variable           | Description                                                      | Default                                     |
+| ------------------ | ---------------------------------------------------------------- | ------------------------------------------- |
+| `BASE_URL`         | Base URL for Sessionnet Duisburg.                                | `https://sessionnet.owl-it.de/duisburg/bi/` |
+| `FEED_TITLE`       | Title of the generated Atom feed.                                | `Ratsinformation Duisburg`                  |
+| `max-entries`      | Maximum number of entries in the feed.                           | `20` (adjustable via URL parameter, max `100`) |
+| `ADAPTER_CACHE_DIR` | Directory for the page/feed cache and logs.                    | `sys_get_temp_dir()/sessionnet_duisburg_cache` |
 
 
 ---
@@ -91,10 +92,8 @@ For integration with **FreshRSS**:
 
 ## 📝 **Logging**
 
-Problems and feed rebuilds are logged to `logs/adapter.log` inside the cache
-directory (e.g. `/tmp/sessionnet_duisburg_cache/logs/adapter.log`). A cache hit
-writes nothing, so the file only grows when a feed is rebuilt or something goes
-wrong.
+Feed rebuilds, cache hits and problems are logged to `logs/adapter.log` inside
+the cache directory (e.g. `/tmp/sessionnet_duisburg_cache/logs/adapter.log`).
 
 ```
 [2026-12-03T08:29:21+00:00] INFO feed rebuilt: max-entries=20 entries=14 documents=22

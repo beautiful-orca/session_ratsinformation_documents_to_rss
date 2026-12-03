@@ -2,7 +2,7 @@
 // Sessionnet Duisburg Ratsinformation - RSS Feed Adapter
 // Fetches documents and "Beratungen" (consultations) from Sessionnet Duisburg
 // Usage: Access this script directly (e.g., /server.php)
-// Optional: ?max-entries=20 to limit the number of entries (default: 20)
+// Optional: ?max-entries=20 to limit the number of entries (default: 20, capped at 100)
 // Optional: ?no-cache=1 to bypass the cache for this request
 
 // Nothing PHP emits on its own (deprecation notices, warnings) may reach the
@@ -15,11 +15,15 @@ const FEED_URL = 'https://sessionnet.owl-it.de/duisburg/bi/do0040.asp';
 const FEED_TITLE = 'Ratsinformation Duisburg';
 const BASE_URL = 'https://sessionnet.owl-it.de/duisburg/bi/';
 
-// Configurable via URL parameter: ?max-entries=20
-$maxEntries = isset($_GET['max-entries']) ? max(1, (int)$_GET['max-entries']) : 20;
+// Configurable via URL parameter: ?max-entries=20. Capped at MAX_ENTRIES_LIMIT
+// so a huge value can't turn into a huge detail-page fetch batch.
+define('MAX_ENTRIES_LIMIT', 100);
+$maxEntries = isset($_GET['max-entries']) ? min(MAX_ENTRIES_LIMIT, max(1, (int)$_GET['max-entries'])) : 20;
 
 // --- Cache configuration ---
-define('CACHE_DIR', sys_get_temp_dir() . '/sessionnet_duisburg_cache');
+// Overridable via ADAPTER_CACHE_DIR (compose.yaml mounts a volume there) so the
+// cache survives container restarts; falls back to the temp dir otherwise.
+define('CACHE_DIR', getenv('ADAPTER_CACHE_DIR') ?: sys_get_temp_dir() . '/sessionnet_duisburg_cache');
 // The main listing page changes more often than detail/Beratungen pages,
 // which rarely change once published, so they get different TTLs.
 define('CACHE_TTL_LIST', 55 * 60);        // 55 minutes for the main list page
@@ -31,6 +35,16 @@ $noCache = isset($_GET['no-cache']) && $_GET['no-cache'] == '1';
 // How many HTTP requests to run in parallel when warming the cache for
 // detail / Beratungen pages. Keep this modest to be polite to the upstream server.
 define('MAX_CONCURRENT_REQUESTS', 8);
+// Per-request timeout inside a batch (single fetches keep the 15 s default).
+define('FETCH_BATCH_TIMEOUT', 10);
+// Overall deadline for a whole batch — bounds the worst-case request time so a
+// slow upstream can't stall the server for minutes.
+define('FETCH_BATCH_DEADLINE', 30);
+// Single fetches retry once on transport errors, 429 and 5xx.
+define('FETCH_MAX_ATTEMPTS', 2);
+// How long a request waits for another request's in-progress feed rebuild
+// (under the rebuild lock) before taking the lock itself.
+define('REBUILD_WAIT_SECONDS', 60);
 
 // Whole-feed output cache: the fully-assembled Atom XML, keyed by max-entries.
 // On a hit this skips everything — no list fetch, no detail/Beratungen fetches,
@@ -158,14 +172,54 @@ function cacheCleanup(int $maxAge): void {
     }
 }
 
+/**
+ * Take the rebuild lock so only one request at a time rebuilds the feed.
+ * Waits up to REBUILD_WAIT_SECONDS for the current rebuild to finish (its
+ * result is then picked up from the feed cache), then takes the lock blocking.
+ * Returns null when locking is impossible — the rebuild still works, just
+ * without protection against a concurrent stampede.
+ *
+ * @return resource|null
+ */
+function acquireRebuildLock() {
+    if (!ensureCacheDir()) {
+        return null;
+    }
+    $fh = @fopen(CACHE_DIR . '/rebuild.lock', 'c');
+    if ($fh === false) {
+        return null;
+    }
+    if (@flock($fh, LOCK_EX | LOCK_NB)) {
+        return $fh;
+    }
+    $deadline = microtime(true) + REBUILD_WAIT_SECONDS;
+    while (microtime(true) < $deadline) {
+        usleep(200000);
+        if (@flock($fh, LOCK_EX | LOCK_NB)) {
+            return $fh;
+        }
+    }
+    @flock($fh, LOCK_EX);
+    return $fh;
+}
+
+/**
+ * @param resource|null $fh
+ */
+function releaseRebuildLock($fh): void {
+    if (is_resource($fh)) {
+        @flock($fh, LOCK_UN);
+        @fclose($fh);
+    }
+}
+
 // ---------------------------------------------------------------------
 // Logging
 // ---------------------------------------------------------------------
 
 // Diagnostics go to a file next to the cache, size-rotated so the script can
 // run unattended: once the active file reaches LOG_MAX_BYTES it becomes .1, the
-// older rotations shift up, and anything past LOG_KEEP is dropped. Only
-// problems and feed builds are logged — a cache hit writes nothing.
+// older rotations shift up, and anything past LOG_KEEP is dropped.
 const LOG_MAX_BYTES = 1048576; // 1 MiB per file
 const LOG_KEEP      = 3;       // rotated files kept, newest first: .1 .. .3
 
@@ -226,25 +280,62 @@ function discardBufferedOutput(): void {
 // Text / URL helpers
 // ---------------------------------------------------------------------
 
-// Precomputed replacement table for fixing common UTF-8-as-Latin1 mojibake.
+// Fallback replacement table for common UTF-8-as-Latin1 mojibake, used only
+// when the byte-wise reversal in fixMojibake() is not possible.
 const MOJIBAKE_MAP = [
     'lÃ¤' => 'lä', 'lÃ¶' => 'lö', 'lÃ¼' => 'lü',
     'LÃ¤' => 'Lä', 'LÃ¶' => 'Lö', 'LÃ¼' => 'Lü',
     'Ã¤' => 'ä', 'Ã¶' => 'ö', 'Ã¼' => 'ü', 'Ã©' => 'é', 'Ã¨' => 'è',
 ];
 
-function cleanText(string $text): string {
-    $text = strtr($text, MOJIBAKE_MAP);
-    $text = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', '', $text);
-    return htmlspecialchars($text, ENT_XML1 | ENT_SUBSTITUTE, 'UTF-8');
+/**
+ * Undo UTF-8-read-as-Latin1 mojibake, but only when the string actually shows
+ * the double-encoding signature (a char in U+00C0-U+00FF followed by one in
+ * U+0080-U+00BF, e.g. "Ã¤"). Applied unconditionally, a replacement table would
+ * corrupt legitimate text that happens to contain those characters.
+ */
+function fixMojibake(string $text): string {
+    if (preg_match('/[\x{c0}-\x{ff}][\x{80}-\x{bf}]/u', $text) !== 1) {
+        return $text;
+    }
+    // Reversing byte-wise recovers the original UTF-8; keep the result only if
+    // it really is valid UTF-8, otherwise fall back to the replacement table.
+    if (function_exists('iconv')) {
+        $reversed = @iconv('UTF-8', 'ISO-8859-1', $text);
+        if (is_string($reversed) && $reversed !== '' && preg_match('//u', $reversed) === 1) {
+            return $reversed;
+        }
+    }
+    return strtr($text, MOJIBAKE_MAP);
 }
 
-function cleanHref(string $href): string {
-    $href = urldecode($href);
-    if (!preg_match('/^https?:\/\//i', $href)) {
-        $href = BASE_URL . ltrim($href, '/');
+function cleanText(string $text): string {
+    $text = fixMojibake($text);
+    // On invalid UTF-8 the /u pattern returns null, which would crash the
+    // string return type with a TypeError — fall back to a byte-wise strip.
+    $stripped = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', '', $text);
+    if ($stripped === null) {
+        $stripped = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $text) ?? $text;
     }
-    return $href;
+    return htmlspecialchars($stripped, ENT_XML1 | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+/**
+ * Normalize an href scraped from Sessionnet HTML. The DOM has already
+ * entity-decoded the attribute, so no urldecode() here — it would corrupt
+ * URLs that legitimately contain percent-sequences. Only http(s) and mailto
+ * survive as-is; any other scheme (javascript:, data:, ...) is dropped, and
+ * relative paths are anchored to BASE_URL.
+ */
+function cleanHref(string $href): string {
+    $href = trim($href);
+    if (preg_match('/^(https?:\/\/|mailto:)/i', $href)) {
+        return $href;
+    }
+    if (preg_match('/^[a-z][a-z0-9+.-]*:/i', $href)) {
+        return '';
+    }
+    return BASE_URL . ltrim($href, '/');
 }
 
 // ---------------------------------------------------------------------
@@ -255,7 +346,7 @@ function cleanHref(string $href): string {
  * Build a cURL handle with shared, sane defaults.
  * @throws RuntimeException if curl_init fails (e.g. curl extension misconfigured)
  */
-function newCurlHandle(string $url): CurlHandle {
+function newCurlHandle(string $url, int $timeout = 15): CurlHandle {
     $ch = curl_init($url);
     if ($ch === false) {
         throw new RuntimeException('curl_init failed for URL: ' . $url);
@@ -270,7 +361,7 @@ function newCurlHandle(string $url): CurlHandle {
             'Accept-Language: de,en-US;q=0.7,en;q=0.3',
         ],
         CURLOPT_ENCODING => '',
-        CURLOPT_TIMEOUT => 15,
+        CURLOPT_TIMEOUT => $timeout,
         CURLOPT_CONNECTTIMEOUT => 8,
         CURLOPT_SSL_VERIFYPEER => true,
         CURLOPT_SSL_VERIFYHOST => 2,
@@ -327,7 +418,29 @@ function isSessionnetErrorPage(string $html, string $effectiveUrl = ''): bool {
 }
 
 /**
- * Fetch a single URL, transparently using the local cache.
+ * Classify a finished transfer: '' when the response is usable page content,
+ * otherwise a short reason. Shared by the single and the batch fetcher so both
+ * apply exactly the same rules.
+ */
+function classifyFetchFailure(string $content, int $httpCode, string $effectiveUrl, string $curlError = ''): string {
+    if ($curlError !== '') {
+        return $curlError;
+    }
+    if ($httpCode !== 200) {
+        return "HTTP error: $httpCode";
+    }
+    if ($content === '') {
+        return 'Empty response';
+    }
+    if (isSessionnetErrorPage($content, $effectiveUrl)) {
+        return "Sessionnet error page (HTTP $httpCode)";
+    }
+    return '';
+}
+
+/**
+ * Fetch a single URL, transparently using the local cache. Transport errors,
+ * 429 and 5xx are retried once before falling back to a stale copy.
  */
 function fetchHtml(string $url, int $ttl = CACHE_TTL_DETAIL, bool $bypassCache = false): string {
     $pageKey = cacheKey('page', $url);
@@ -339,24 +452,24 @@ function fetchHtml(string $url, int $ttl = CACHE_TTL_DETAIL, bool $bypassCache =
         }
     }
 
-    $ch = newCurlHandle($url);
-    $html = curl_exec($ch);
-    $error = curl_error($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $effectiveUrl = (string)curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
-    curl_close($ch);
-
-    // Everything that must not be treated as page content, in the order the
-    // evidence becomes available.
+    $html = '';
     $reason = '';
-    if ($error) {
-        $reason = $error;
-    } elseif ($httpCode !== 200) {
-        $reason = "HTTP error: $httpCode";
-    } elseif (empty($html)) {
-        $reason = 'Empty response';
-    } elseif (isSessionnetErrorPage($html, $effectiveUrl)) {
-        $reason = "Sessionnet error page (HTTP $httpCode)";
+    for ($attempt = 1; $attempt <= FETCH_MAX_ATTEMPTS; $attempt++) {
+        $ch = newCurlHandle($url);
+        $execResult = curl_exec($ch);
+        $error = curl_error($ch);
+        $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $effectiveUrl = (string)curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
+        curl_close($ch);
+
+        $html = $execResult === false ? '' : (string)$execResult;
+        $reason = classifyFetchFailure($html, $httpCode, $effectiveUrl, $error);
+
+        $transient = $error !== '' || $httpCode === 429 || $httpCode >= 500;
+        if ($reason === '' || !$transient || $attempt === FETCH_MAX_ATTEMPTS) {
+            break;
+        }
+        usleep(300000);
     }
 
     if ($reason !== '') {
@@ -423,7 +536,7 @@ function fetchHtmlBatch(array $urls, int $ttl, bool $bypassCache = false): array
         while ($active < MAX_CONCURRENT_REQUESTS && !empty($queue)) {
             $url = array_shift($queue);
             try {
-                $ch = newCurlHandle($url);
+                $ch = newCurlHandle($url, FETCH_BATCH_TIMEOUT);
             } catch (RuntimeException $e) {
                 continue;
             }
@@ -438,10 +551,19 @@ function fetchHtmlBatch(array $urls, int $ttl, bool $bypassCache = false): array
     $maxIterations = (count($toFetch) + MAX_CONCURRENT_REQUESTS) * 200;
     $iterations = 0;
     $running = null;
+    $deadline = microtime(true) + FETCH_BATCH_DEADLINE;
 
     do {
         $iterations++;
-        if ($iterations > $maxIterations) {
+        if ($iterations > $maxIterations || microtime(true) > $deadline) {
+            $dropped = count($queue) + $active;
+            if ($dropped > 0) {
+                logEvent('WARN', sprintf(
+                    'batch fetch stopped early (iteration cap or %ds deadline); %d URL(s) not fetched',
+                    FETCH_BATCH_DEADLINE,
+                    $dropped
+                ));
+            }
             break;
         }
 
@@ -456,26 +578,17 @@ function fetchHtmlBatch(array $urls, int $ttl, bool $bypassCache = false): array
             $url = $handles[$id]['url'] ?? null;
 
             if ($url !== null) {
-                $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
                 $effectiveUrl = (string)curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
-                $content = curl_multi_getcontent($ch);
+                $content = (string)curl_multi_getcontent($ch);
                 // A transport failure surfaces in the CURLcode of the finished
                 // transfer, which curl_error() does not report on a multi handle.
                 $result = $info['result'] ?? CURLE_OK;
                 $error = $result !== CURLE_OK
-                    ? (curl_strerror($result) ?? ('cURL error ' . $result))
+                    ? (curl_strerror($result) ?: ('cURL error ' . $result))
                     : '';
 
-                $reason = '';
-                if ($error !== '') {
-                    $reason = $error;
-                } elseif ($httpCode !== 200) {
-                    $reason = 'HTTP error: ' . $httpCode;
-                } elseif (empty($content)) {
-                    $reason = 'Empty response';
-                } elseif (isSessionnetErrorPage($content, $effectiveUrl)) {
-                    $reason = 'Sessionnet error page (HTTP ' . $httpCode . ')';
-                }
+                $reason = classifyFetchFailure($content, $httpCode, $effectiveUrl, $error);
 
                 if ($reason === '') {
                     $html = normalizeFetchedHtml($content);
@@ -501,7 +614,7 @@ function fetchHtmlBatch(array $urls, int $ttl, bool $bypassCache = false): array
             $active--;
             $enqueue();
         }
-    } while (($running > 0 || !empty($queue)) && $iterations <= $maxIterations);
+    } while (($running > 0 || !empty($queue)) && $iterations <= $maxIterations && microtime(true) <= $deadline);
 
     curl_multi_close($mh);
     return $results;
@@ -548,11 +661,11 @@ function parseBeratungenHtml(string $html): array {
             $nameLink = $xpath->query('.//div[contains(@class, "smc-el-h")]/a', $docContainer);
             if ($nameLink->length > 0) {
                 $docName = trim($nameLink->item(0)->nodeValue);
-                $docHref = $nameLink->item(0)->getAttribute('href');
-                if (!empty($docName) && !empty($docHref)) {
+                $docUrl = cleanHref($nameLink->item(0)->getAttribute('href'));
+                if (!empty($docName) && $docUrl !== '') {
                     $beratungDocuments[] = [
                         'name' => cleanText($docName),
-                        'url' => cleanHref($docHref),
+                        'url' => $docUrl,
                     ];
                 }
             }
@@ -581,7 +694,10 @@ function parseDetailHtml(string $html): array {
         'art' => 'vovaname',
     ];
     foreach ($fieldMap as $key => $class) {
-        $node = $xpath->query("//div[contains(@class,\"$class\") and not(contains(@class,\"_title\"))]");
+        // Token match on the class attribute: contains(@class, "vobetr") would
+        // also match a hypothetical "vobetrfoo".
+        $classAttr = "concat(' ', normalize-space(@class), ' ')";
+        $node = $xpath->query("//div[contains($classAttr, ' $class ') and not(contains($classAttr, ' {$class}_title '))]");
         if ($node->length > 0) {
             $metadata[$key] = trim($node->item(0)->nodeValue);
         }
@@ -621,7 +737,10 @@ function parseTagesordnungHtml(string $html): array {
             $href = $link->getAttribute('href');
             $text = trim($link->nodeValue);
             if (preg_match('/niederschrift/i', $text . ' ' . $href)) {
-                $niederschriftUrls[] = cleanHref($href);
+                $url = cleanHref($href);
+                if ($url !== '') {
+                    $niederschriftUrls[] = $url;
+                }
             }
         }
 
@@ -671,24 +790,25 @@ function parseListRows(string $html, int $maxEntries): array {
                 $nameLink = $xpath->query('.//div[contains(@class,"smc-el-h")]/a', $docContainer);
                 if ($nameLink->length > 0) {
                     $docName = trim($nameLink->item(0)->nodeValue);
-                    $docHref = $nameLink->item(0)->getAttribute('href');
+                    $docUrl = cleanHref($nameLink->item(0)->getAttribute('href'));
                     $docDateNode = $xpath->query('.//ul[contains(@class,"smc-detail-list")]/li[1]', $docContainer);
                     $docDate = $docDateNode->length > 0 ? trim($docDateNode->item(0)->nodeValue) : $date;
 
-                    if (!empty($docName) && !empty($docHref)) {
+                    if (!empty($docName) && $docUrl !== '') {
                         $documents[] = [
                             'name' => cleanText($docName),
-                            'url' => cleanHref($docHref),
+                            'url' => $docUrl,
                             'date' => $docDate,
                         ];
                     }
                 }
             }
 
-            if (!empty($title) && !empty($link)) {
+            $linkUrl = cleanHref($link);
+            if (!empty($title) && $linkUrl !== '') {
                 $items[] = [
                     'title' => cleanText($title),
-                    'link' => cleanHref($link),
+                    'link' => $linkUrl,
                     'date' => $date,
                     'tag' => cleanText($tag),
                     'documents' => $documents,
@@ -716,7 +836,7 @@ function enrichItemsWithDetails(array $items, bool $bypassCache): array {
         if (preg_match('/__kvonr=(\d+)/', $url, $m)) {
             $kvonrByUrl[$url] = $m[1];
         }
-        $isSitzungByUrl[$url] = (strpos($url, '/si') !== false);
+        $isSitzungByUrl[$url] = (preg_match('#/si\d+\.asp#i', $url) === 1);
         if (!$isSitzungByUrl[$url] && isset($kvonrByUrl[$url])) {
             $beratungenUrls[BASE_URL . 'vo0053.asp?__kvonr=' . $kvonrByUrl[$url]] = $kvonrByUrl[$url];
         }
@@ -820,7 +940,11 @@ function buildItemContent(array $meta, array $documents, array $beratungen, arra
     if (!empty($beratungen)) {
         $bLines = ['<div class="beratungen"><strong>Beratungen:</strong><ul>'];
         foreach ($beratungen as $beratung) {
-            $bLines[] = sprintf('  <li><a href="%s">%s</a>', htmlspecialchars($beratung['url'], ENT_XML1), $beratung['title']);
+            if ($beratung['url'] !== '') {
+                $bLines[] = sprintf('  <li><a href="%s">%s</a>', htmlspecialchars($beratung['url'], ENT_XML1), $beratung['title']);
+            } else {
+                $bLines[] = '  <li>' . $beratung['title'];
+            }
             if (!empty($beratung['documents'])) {
                 $bLines[] = '<ul>';
                 foreach ($beratung['documents'] as $doc) {
@@ -895,6 +1019,7 @@ function toAtom(array $items): string {
             . "    <id>{$linkXml}</id>\n"
             . "    <title>{$titleXml}</title>\n"
             . "    <link href=\"{$linkXml}\"/>\n"
+            . "    <published>{$date}</published>\n"
             . "    <updated>{$date}</updated>\n";
 
         if (!empty($item['tag'])) {
@@ -946,6 +1071,24 @@ function assertValidFeedXml(string $xml): void {
 // ---------------------------------------------------------------------
 
 /**
+ * If-None-Match comparison per RFC 7232: weak validators (W/"...") compare by
+ * their opaque tag, the header may carry a comma-separated list, and "*"
+ * matches any current representation.
+ */
+function etagMatches(string $ifNoneMatch, string $etag): bool {
+    foreach (explode(',', $ifNoneMatch) as $candidate) {
+        $candidate = trim($candidate);
+        if ($candidate === '*') {
+            return true;
+        }
+        if (preg_replace('/^W\//i', '', $candidate) === $etag) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * Send the feed, honoring conditional requests. Anything PHP wrote into the
  * output buffer is discarded first: it would land in front of the XML and make
  * the feed unparseable.
@@ -961,7 +1104,7 @@ function sendFeed(string $atom, int $mtime): void {
 
     $clientEtag = $_SERVER['HTTP_IF_NONE_MATCH'] ?? null;
     $clientSince = $_SERVER['HTTP_IF_MODIFIED_SINCE'] ?? null;
-    $notModified = ($clientEtag !== null && trim($clientEtag) === $etag)
+    $notModified = ($clientEtag !== null && etagMatches($clientEtag, $etag))
         || ($clientSince !== null && strtotime($clientSince) !== false && strtotime($clientSince) >= $mtime);
 
     if ($notModified) {
@@ -1003,19 +1146,42 @@ register_shutdown_function(function () {
 });
 
 try {
+    $startTime = microtime(true);
     $feedCacheKey = cacheKey('feed', 'max-entries=' . $maxEntries);
     $atom = null;
     $feedMtime = time();
+    $lock = null;
 
     if (!$noCache) {
+        // Feed cache entries are only written atomically after validation, so a
+        // hit is trusted as-is — no need to re-parse the whole document on every
+        // request just to prove the cache isn't corrupt.
         $cachedFeed = cacheGetWithAge($feedCacheKey, CACHE_TTL_FEED);
         if ($cachedFeed !== null) {
-            try {
-                assertValidFeedXml($cachedFeed['value']);
+            $atom = $cachedFeed['value'];
+            $feedMtime = $cachedFeed['mtime'];
+            logEvent('INFO', sprintf(
+                'feed served from cache: max-entries=%d age=%ds',
+                $maxEntries,
+                time() - $feedMtime
+            ));
+        }
+    }
+
+    if ($atom === null) {
+        // Serialize rebuilds: the first request takes the lock and rebuilds,
+        // concurrent requests wait for it and then serve the fresh cache entry.
+        $lock = acquireRebuildLock();
+        if (!$noCache) {
+            $cachedFeed = cacheGetWithAge($feedCacheKey, CACHE_TTL_FEED);
+            if ($cachedFeed !== null) {
                 $atom = $cachedFeed['value'];
                 $feedMtime = $cachedFeed['mtime'];
-            } catch (RuntimeException $e) {
-                logEvent('WARN', 'discarding cached feed: ' . $e->getMessage());
+                logEvent('INFO', sprintf(
+                    'feed served from cache after waiting for rebuild: max-entries=%d age=%ds',
+                    $maxEntries,
+                    time() - $feedMtime
+                ));
             }
         }
     }
@@ -1056,13 +1222,16 @@ try {
                 $documentCount += count($item['documents'] ?? []);
             }
             logEvent('INFO', sprintf(
-                'feed rebuilt: max-entries=%d entries=%d documents=%d',
+                'feed rebuilt: max-entries=%d entries=%d documents=%d in %.1fs',
                 $maxEntries,
                 count($items),
-                $documentCount
+                $documentCount,
+                microtime(true) - $startTime
             ));
         }
     }
+
+    releaseRebuildLock($lock);
 
     cacheCleanup(max(CACHE_TTL_LIST, CACHE_TTL_DETAIL, CACHE_TTL_FEED) * 3);
 
